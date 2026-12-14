@@ -175,8 +175,8 @@ window.__ModuleLoader__.load({
 
     function toneOf(level) {
       const risk = riskOf(level)
-      if (risk === 2) return { color: '#dc2626', border: 'rgba(220,38,38,.55)' }
-      if (risk === 1) return { color: '#b45309', border: 'rgba(180,83,9,.55)' }
+      if (risk === 2) return { color: 'var(--dsw-alias-state-error-primary, #dc2626)', border: 'var(--dsw-alias-state-error-primary, #dc2626)' }
+      if (risk === 1) return { color: 'var(--dsw-alias-state-warn-primary, #b45309)', border: 'var(--dsw-alias-state-warn-primary, #b45309)' }
       return { color: 'inherit', border: 'var(--dsw-alias-border-l1, #ccc)' }
     }
 
@@ -495,7 +495,11 @@ window.__ModuleLoader__.load({
               ...levels.map((level) => {
                 const active = level.selected
                 const risk = riskOf(level)
-                const color = risk === 2 ? '#dc2626' : risk === 1 ? '#b45309' : 'inherit'
+                const color = risk === 2
+                  ? 'var(--dsw-alias-state-error-primary, #dc2626)'
+                  : risk === 1
+                    ? 'var(--dsw-alias-state-warn-primary, #b45309)'
+                    : 'inherit'
                 const disabled = !level.reachable || busyNow
                 const worker = level.worker
                 const status = level.active
@@ -591,7 +595,7 @@ window.__ModuleLoader__.load({
                 current.id === 'system' || current.id === 'trustedinstaller'
                   ? h(
                       'div',
-                      { style: { color: '#b45309', marginTop: 4, whiteSpace: 'pre-wrap' } },
+                      { style: { color: 'var(--dsw-alias-state-warn-primary, #b45309)', marginTop: 4, whiteSpace: 'pre-wrap' } },
                       pick(
                         lang,
                         'SYSTEM/TI 下沙箱已关闭：工作区写入不可用，仅完全权限/只读。',
@@ -602,7 +606,7 @@ window.__ModuleLoader__.load({
                 state.pendingRestore
                   ? h(
                       'div',
-                      { style: { color: '#b45309', marginTop: 4, whiteSpace: 'pre-wrap' } },
+                      { style: { color: 'var(--dsw-alias-state-warn-primary, #b45309)', marginTop: 4, whiteSpace: 'pre-wrap' } },
                       pick(
                         lang,
                         `上次使用「${levelName(levels.find((entry) => entry.id === state.pendingRestore), lang) || state.pendingRestore}」，重启后需要重新确认。`,
@@ -611,7 +615,7 @@ window.__ModuleLoader__.load({
                     )
                   : null,
                 error
-                  ? h('div', { style: { color: '#dc2626', marginTop: 4, whiteSpace: 'pre-wrap' } }, error)
+                  ? h('div', { style: { color: 'var(--dsw-alias-state-error-primary, #dc2626)', marginTop: 4, whiteSpace: 'pre-wrap' } }, error)
                   : null,
               ),
             )
@@ -725,7 +729,7 @@ window.__ModuleLoader__.load({
                 pendingLevel?.id === 'system' || pendingLevel?.id === 'trustedinstaller'
                   ? h(
                       'div',
-                      { style: { marginTop: 6, color: '#b45309', whiteSpace: 'pre-wrap' } },
+                      { style: { marginTop: 6, color: 'var(--dsw-alias-state-warn-primary, #b45309)', whiteSpace: 'pre-wrap' } },
                       pick(
                         lang,
                         '确认后会自动关闭工作区沙箱：工作区写入不可用，仅完全权限/只读。',
@@ -742,7 +746,7 @@ window.__ModuleLoader__.load({
                           gap: 8,
                           alignItems: 'flex-start',
                           marginTop: 12,
-                          color: '#b91c1c',
+                          color: 'var(--dsw-alias-state-error-primary, #b91c1c)',
                           fontSize: 12,
                           cursor: 'pointer',
                         },
@@ -765,7 +769,7 @@ window.__ModuleLoader__.load({
                     )
                   : null,
                 error
-                  ? h('div', { style: { color: '#dc2626', marginTop: 10, whiteSpace: 'pre-wrap' } }, error)
+                  ? h('div', { style: { color: 'var(--dsw-alias-state-error-primary, #dc2626)', marginTop: 10, whiteSpace: 'pre-wrap' } }, error)
                   : null,
                 h(
                   'div',
