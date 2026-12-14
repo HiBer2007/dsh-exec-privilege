@@ -77,7 +77,11 @@ window.__ModuleLoader__.load({
 .ep-item:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); }
 .ep-item:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.16)); }
 .ep-item[data-active="true"] { background: var(--dsw-alias-bg-module-platform, rgba(127,127,127,.12)); border-color: var(--dsw-alias-border-l2, #999); }
-.ep-scrim { background: var(--dsw-specific-mask, rgba(0,0,0,.55)); }
+.ep-scrim {
+  background: var(--dsw-alias-bg-mask-1, rgba(0,0,0,.55));
+  -webkit-backdrop-filter: var(--dsw-mask-blur, none);
+  backdrop-filter: var(--dsw-mask-blur, none);
+}
 .ep-card {
   border-radius: var(--dsw-radius-xl, 14px);
   background: var(--dsw-alias-bg-layer-1, #fff);
