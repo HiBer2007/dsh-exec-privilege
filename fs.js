@@ -135,6 +135,41 @@ export default class PrivilegedFileSystem extends SandboxedFileSystem {
     return result
   }
 
+  // `apply_patch` (new in DSH 0.2.2) uses patchText plus the delete/move
+  // operations. Overriding only writeText/editText would run those mutations
+  // in the Host process, silently bypassing the selected execution privilege.
+  async patchText(target, hunks, expected, signal, sandboxPolicy) {
+    if (!this.routed) return super.patchText(target, hunks, expected, signal, sandboxPolicy)
+    const checked = await this.checkedTarget(target, sandboxPolicy)
+    throwIfAborted(signal, 'patch')
+    const result = await this.call('fs.patchText', { target: checked, hunks, expected })
+    throwIfAborted(signal, 'patch')
+    return result
+  }
+
+  async deleteFile(target, expected, signal, sandboxPolicy) {
+    if (!this.routed) return super.deleteFile(target, expected, signal, sandboxPolicy)
+    const checked = await this.checkedTarget(target, sandboxPolicy)
+    throwIfAborted(signal, 'delete')
+    const result = await this.call('fs.deleteFile', { target: checked, expected })
+    throwIfAborted(signal, 'delete')
+    return result
+  }
+
+  async moveFile(source, destination, options, signal, sandboxPolicy) {
+    if (!this.routed) return super.moveFile(source, destination, options, signal, sandboxPolicy)
+    const checkedSource = await this.checkedTarget(source, sandboxPolicy)
+    const checkedDestination = await this.checkedTarget(destination, sandboxPolicy)
+    throwIfAborted(signal, 'move')
+    const result = await this.call('fs.moveFile', {
+      source: checkedSource,
+      destination: checkedDestination,
+      options,
+    })
+    throwIfAborted(signal, 'move')
+    return result
+  }
+
   async watch(target, changed, signal) {
     if (!this.routed) return super.watch(target, changed, signal)
     throwIfAborted(signal, 'watch')

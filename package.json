@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-exec-privilege",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Execution-privilege selector for DSH Desktop: normal user, administrator, SYSTEM, TrustedInstaller.",

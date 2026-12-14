@@ -24,6 +24,15 @@
 - 切换是进程级的：新启动的工具使用新级别，已经在运行的命令继续以旧级别跑完。
 - 不再需要高权限时切回「普通用户」即可；执行器退出。
 
+## 兼容性
+
+- **DSH Desktop 0.2.2-rc.5（2026-12-14 实测）**：`exec-privilege`、`fs-privileged`、
+  `shell-privileged` 三个 Host 条目均 active；专用工具、浏览器 Cookie 鉴权、管理员/普通用户
+  切换、SYSTEM 执行器启动均正常。
+- 0.2.2 新增的 `apply_patch` 使用 `ctx.fs.patchText` / `deleteFile` / `moveFile`。本插件在
+  0.1.1 起把这三个修改操作也路由到所选执行器；否则它们会在 Host 进程里以 DSH 本体权限
+  执行，绕过「普通用户 / SYSTEM / TI」的选择。
+
 ## 实现概要
 
 | 组件 | 作用 |

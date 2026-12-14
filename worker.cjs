@@ -356,6 +356,24 @@ async function handleRequest(message) {
         ok(id, await localFs.editText(message.target, message.edit, message.expected, undefined))
         return
       }
+      case 'fs.patchText': {
+        const result = await localFs.patchText(message.target, message.hunks, message.expected, undefined)
+        ok(id, {
+          version: result.version,
+          before: result.before,
+          after: result.after,
+        })
+        return
+      }
+      case 'fs.deleteFile': {
+        ok(id, await localFs.deleteFile(message.target, message.expected, undefined))
+        return
+      }
+      case 'fs.moveFile': {
+        const result = await localFs.moveFile(message.source, message.destination, message.options ?? {}, undefined)
+        ok(id, result)
+        return
+      }
       case 'fs.watch':
         watchTarget(id, message)
         return
