@@ -1,13 +1,19 @@
 // @local/dsh-exec-privilege/fs
 //
-// `ctx.fs` provider that keeps the shipped `SandboxedFileSystem` policy seam
-// (read-only / workspace-write / full-access containment) but executes the
-// actual file operations inside the selected privilege worker.
+// Non-destructive `ctx.fs` router. It does NOT replace the shipped
+// `SandboxedFileSystem` provider and does NOT disable `fs-sandbox`: replacing a
+// core provider makes the Host tear the whole filesystem service down during
+// installation, which also drops every Session that depends on it. Instead the
+// live service is decorated in place, so the service instance, its dependents,
+// and the open Sessions stay exactly where they are.
+//
+// The shipped policy fence still runs in the Host. When the current Session has
+// selected a worker level, only the actual file operation is forwarded to that
+// worker; the sandbox decision remains the Host's.
 import { findRuntimeDir, loadPackage } from './runtime.js'
 
 const runtimeDir = findRuntimeDir()
 if (!runtimeDir) throw new Error('exec-privilege/fs: cannot locate the DSH runtime directory')
-const { SandboxedFileSystem } = loadPackage(runtimeDir, '@deepseek-ai/dsh-fs-sandbox')
 const { FsError } = loadPackage(runtimeDir, '@deepseek-ai/dsh-fs')
 
 function asFsError(error) {
@@ -23,156 +29,205 @@ function throwIfAborted(signal, verb) {
 }
 
 /**
- * Filesystem backend that routes reads/writes through the selected
- * execution-privilege worker while retaining the sandbox fence.
+ * Decorate one live filesystem service with worker routing.
+ *
+ * Every wrapper picks the level for the calling Session (from the per-call
+ * sandbox policy when it carries a session, otherwise from the initiating
+ * Agent) and calls the original method when that level is the Host's own.
+ * No method is added to the Cordis registry, so installing or unloading this
+ * plugin never disposes `ctx.fs` or its dependents.
+ *
+ * @param fsService - the live `ctx.fs` service.
+ * @param execService - the execution-privilege service.
+ * @returns a disposer that restores every original method.
  */
-export default class PrivilegedFileSystem extends SandboxedFileSystem {
-  static inject = ['sandboxPolicy', 'execPrivilege']
-
-  constructor(ctx, config) {
-    super(ctx, config)
-  }
-
-  get routed() {
-    return this.ctx.execPrivilege.needsWorker()
-  }
-
-  async call(op, payload) {
+export function installFileRouting(fsService, execService) {
+  if (fsService === undefined || fsService === null) throw new Error('exec-privilege/fs: ctx.fs is unavailable')
+  const originals = new Map()
+  const sessionFor = (policy) => policy?.sessionId ?? execService.currentSessionId()
+  const levelFor = (policy) => execService.levelFor(sessionFor(policy))
+  const call = async (op, payload) => {
     try {
-      return await this.ctx.execPrivilege.fsRequest(op, payload)
+      return await execService.fsRequest(levelFor(payload?.sandboxPolicy), op, payload)
     } catch (error) {
       throw asFsError(error)
     }
   }
+  const define = (name, replacement) => {
+    originals.set(name, fsService[name])
+    Object.defineProperty(fsService, name, {
+      value: replacement,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    })
+  }
 
-  async resolve(path, opts) {
+  define('resolve', async function resolve(path, opts) {
     throwIfAborted(opts?.signal, 'resolve')
-    if (!this.routed) return super.resolve(path, opts)
-    const result = await this.call('fs.resolve', { path, cwd: opts?.cwd ?? this.config.cwd })
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('resolve').call(this, path, opts)
+    const result = await call('fs.resolve', { path, cwd: opts?.cwd ?? this.config?.cwd, sandboxPolicy: { sessionId: execService.currentSessionId() } })
     throwIfAborted(opts?.signal, 'resolve')
     return result
-  }
+  })
 
-  async stat(target, signal) {
+  define('stat', async function stat(target, signal) {
     throwIfAborted(signal, 'stat')
-    if (!this.routed) return super.stat(target, signal)
-    const result = await this.call('fs.stat', { target })
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('stat').call(this, target, signal)
+    const result = await call('fs.stat', { target, sandboxPolicy: { sessionId: execService.currentSessionId() } })
     throwIfAborted(signal, 'stat')
     return result
-  }
+  })
 
-  async lstat(path, opts, signal) {
+  define('lstat', async function lstat(path, opts, signal) {
     throwIfAborted(signal, 'lstat')
-    if (!this.routed) return super.lstat(path, opts, signal)
-    const result = await this.call('fs.lstat', { path, cwd: opts?.cwd ?? this.config.cwd })
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('lstat').call(this, path, opts, signal)
+    const result = await call('fs.lstat', { path, cwd: opts?.cwd ?? this.config?.cwd, sandboxPolicy: { sessionId: execService.currentSessionId() } })
     throwIfAborted(signal, 'lstat')
     return result
-  }
+  })
 
-  async readText(target, signal) {
+  define('readText', async function readText(target, signal) {
     throwIfAborted(signal, 'read')
-    if (!this.routed) return super.readText(target, signal)
-    const result = await this.call('fs.readText', { target })
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('readText').call(this, target, signal)
+    const result = await call('fs.readText', { target, sandboxPolicy: { sessionId: execService.currentSessionId() } })
     throwIfAborted(signal, 'read')
     return result
-  }
+  })
 
-  streamText(target, signal) {
-    if (!this.routed) return super.streamText(target, signal)
+  define('streamText', function streamText(target, signal) {
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('streamText').call(this, target, signal)
     if (signal?.aborted) return Promise.reject(new FsError('read aborted', 'FS_ABORTED'))
-    const source = this.ctx.execPrivilege.fsStreamText(target)
+    const source = execService.fsStreamText(level, target)
     return (async function* stream() {
       for await (const chunk of await source) {
         if (signal?.aborted) throw new FsError('read aborted', 'FS_ABORTED')
         yield typeof chunk === 'string' ? chunk : chunk?.text ?? ''
       }
     })()
-  }
+  })
 
-  async readBytes(target, signal, maxBytes) {
+  define('readBytes', async function readBytes(target, signal, maxBytes) {
     throwIfAborted(signal, 'read')
-    if (!this.routed) return super.readBytes(target, signal, maxBytes)
-    const result = await this.call('fs.readBytes', { target, maxBytes })
-    throwIfAborted(signal, 'read')
-    return Buffer.from(result.data, 'base64')
-  }
-
-  async readByteRange(target, range, signal) {
-    throwIfAborted(signal, 'read')
-    if (!this.routed) return super.readByteRange(target, range, signal)
-    const result = await this.call('fs.readByteRange', { target, range })
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('readBytes').call(this, target, signal, maxBytes)
+    const result = await call('fs.readBytes', { target, maxBytes, sandboxPolicy: { sessionId: execService.currentSessionId() } })
     throwIfAborted(signal, 'read')
     return Buffer.from(result.data, 'base64')
-  }
+  })
 
-  async listDir(target, signal) {
+  define('readByteRange', async function readByteRange(target, range, signal) {
+    throwIfAborted(signal, 'read')
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('readByteRange').call(this, target, range, signal)
+    const result = await call('fs.readByteRange', { target, range, sandboxPolicy: { sessionId: execService.currentSessionId() } })
+    throwIfAborted(signal, 'read')
+    return Buffer.from(result.data, 'base64')
+  })
+
+  define('listDir', async function listDir(target, signal) {
     throwIfAborted(signal, 'list')
-    if (!this.routed) return super.listDir(target, signal)
-    const result = await this.call('fs.listDir', { target })
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('listDir').call(this, target, signal)
+    const result = await call('fs.listDir', { target, sandboxPolicy: { sessionId: execService.currentSessionId() } })
     throwIfAborted(signal, 'list')
     return result
-  }
+  })
 
-  async writeText(target, content, expected, signal, sandboxPolicy) {
-    // Direct mode must hand the ORIGINAL policy to the parent: calling
-    // checkedTarget here and then super.writeText(checked, ...) would re-run
-    // the fence without a policy and fall back to the deployment default,
-    // denying writes the session explicitly allows.
-    if (!this.routed) return super.writeText(target, content, expected, signal, sandboxPolicy)
-    const checked = await this.checkedTarget(target, sandboxPolicy)
+  define('writeText', async function writeText(target, content, expected, signal, sandboxPolicy) {
+    const level = levelFor(sandboxPolicy)
+    if (level === execService.hostLevel) return originals.get('writeText').call(this, target, content, expected, signal, sandboxPolicy)
+    const checked = await fsService.checkedTarget(target, sandboxPolicy)
     throwIfAborted(signal, 'write')
-    const result = await this.call('fs.writeText', { target: checked, content, expected })
+    const result = await call('fs.writeText', { target: checked, content, expected, sandboxPolicy })
     throwIfAborted(signal, 'write')
     return result
-  }
+  })
 
-  async editText(target, edit, expected, signal, sandboxPolicy) {
-    if (!this.routed) return super.editText(target, edit, expected, signal, sandboxPolicy)
-    const checked = await this.checkedTarget(target, sandboxPolicy)
+  define('writeBytes', async function writeBytes(target, data, expected, signal, sandboxPolicy) {
+    const level = levelFor(sandboxPolicy)
+    if (level === execService.hostLevel) return originals.get('writeBytes').call(this, target, data, expected, signal, sandboxPolicy)
+    const checked = await fsService.checkedTarget(target, sandboxPolicy)
+    throwIfAborted(signal, 'write')
+    const result = await call('fs.writeBytes', {
+      target: checked,
+      data: Buffer.from(data).toString('base64'),
+      expected,
+      sandboxPolicy,
+    })
+    throwIfAborted(signal, 'write')
+    return result
+  })
+
+  define('editText', async function editText(target, edit, expected, signal, sandboxPolicy) {
+    const level = levelFor(sandboxPolicy)
+    if (level === execService.hostLevel) return originals.get('editText').call(this, target, edit, expected, signal, sandboxPolicy)
+    const checked = await fsService.checkedTarget(target, sandboxPolicy)
     throwIfAborted(signal, 'edit')
-    const result = await this.call('fs.editText', { target: checked, edit, expected })
+    const result = await call('fs.editText', { target: checked, edit, expected, sandboxPolicy })
     throwIfAborted(signal, 'edit')
     return result
-  }
+  })
 
-  // `apply_patch` (new in DSH 0.2.2) uses patchText plus the delete/move
-  // operations. Overriding only writeText/editText would run those mutations
-  // in the Host process, silently bypassing the selected execution privilege.
-  async patchText(target, hunks, expected, signal, sandboxPolicy) {
-    if (!this.routed) return super.patchText(target, hunks, expected, signal, sandboxPolicy)
-    const checked = await this.checkedTarget(target, sandboxPolicy)
+  define('patchText', async function patchText(target, hunks, expected, signal, sandboxPolicy) {
+    const level = levelFor(sandboxPolicy)
+    if (level === execService.hostLevel) return originals.get('patchText').call(this, target, hunks, expected, signal, sandboxPolicy)
+    const checked = await fsService.checkedTarget(target, sandboxPolicy)
     throwIfAborted(signal, 'patch')
-    const result = await this.call('fs.patchText', { target: checked, hunks, expected })
+    const result = await call('fs.patchText', { target: checked, hunks, expected, sandboxPolicy })
     throwIfAborted(signal, 'patch')
     return result
-  }
+  })
 
-  async deleteFile(target, expected, signal, sandboxPolicy) {
-    if (!this.routed) return super.deleteFile(target, expected, signal, sandboxPolicy)
-    const checked = await this.checkedTarget(target, sandboxPolicy)
+  define('deleteFile', async function deleteFile(target, expected, signal, sandboxPolicy) {
+    const level = levelFor(sandboxPolicy)
+    if (level === execService.hostLevel) return originals.get('deleteFile').call(this, target, expected, signal, sandboxPolicy)
+    const checked = await fsService.checkedTarget(target, sandboxPolicy)
     throwIfAborted(signal, 'delete')
-    const result = await this.call('fs.deleteFile', { target: checked, expected })
+    const result = await call('fs.deleteFile', { target: checked, expected, sandboxPolicy })
     throwIfAborted(signal, 'delete')
     return result
-  }
+  })
 
-  async moveFile(source, destination, options, signal, sandboxPolicy) {
-    if (!this.routed) return super.moveFile(source, destination, options, signal, sandboxPolicy)
-    const checkedSource = await this.checkedTarget(source, sandboxPolicy)
-    const checkedDestination = await this.checkedTarget(destination, sandboxPolicy)
+  define('moveFile', async function moveFile(source, destination, options, signal, sandboxPolicy) {
+    const level = levelFor(sandboxPolicy)
+    if (level === execService.hostLevel) return originals.get('moveFile').call(this, source, destination, options, signal, sandboxPolicy)
+    const checkedSource = await fsService.checkedTarget(source, sandboxPolicy)
+    const checkedDestination = await fsService.checkedTarget(destination, sandboxPolicy)
     throwIfAborted(signal, 'move')
-    const result = await this.call('fs.moveFile', {
+    const result = await call('fs.moveFile', {
       source: checkedSource,
       destination: checkedDestination,
       options,
+      sandboxPolicy,
     })
     throwIfAborted(signal, 'move')
     return result
-  }
+  })
 
-  async watch(target, changed, signal) {
-    if (!this.routed) return super.watch(target, changed, signal)
+  define('watch', async function watch(target, changed, signal) {
+    const level = levelFor(undefined)
+    if (level === execService.hostLevel) return originals.get('watch').call(this, target, changed, signal)
     throwIfAborted(signal, 'watch')
-    return this.ctx.execPrivilege.fsWatch(target, changed)
+    return execService.fsWatch(level, target, changed)
+  })
+
+  return () => {
+    for (const [name, original] of originals) {
+      try {
+        Object.defineProperty(fsService, name, {
+          value: original,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        })
+      } catch {}
+    }
+    originals.clear()
   }
 }

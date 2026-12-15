@@ -238,9 +238,17 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function makeExecPrivilege(ctx) {
+    function makeExecPrivilege(ctx, evidence) {
       return function ExecPrivilegeControl(props) {
         const lang = useLang(ctx)
+        const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+        // The host's application-document portal is the supported way to leave
+        // the composer subtree. A fixed overlay rendered inside the docked
+        // composer is sized and centered by that composer (an ancestor with
+        // backdrop-filter becomes the containing block), which is exactly the
+        // "centered on the input box" symptom.
+        const Portal = typeof props.useDocumentPortal === 'function' ? props.useDocumentPortal() : null
+        evidence.portal = Portal !== null
         const [state, setState] = React.useState(null)
         const [open, setOpen] = React.useState(false)
         const [busy, setBusy] = React.useState(null)
@@ -252,7 +260,8 @@ window.__ModuleLoader__.load({
 
         const load = React.useCallback(async () => {
           try {
-            const response = await fetch('/exec-privilege/state', {
+            const query = sessionId === '' ? '' : `?sessionId=${encodeURIComponent(sessionId)}`
+            const response = await fetch(`/exec-privilege/state${query}`, {
               cache: 'no-store',
               credentials: 'same-origin',
               headers: { accept: 'application/json' },
@@ -263,17 +272,28 @@ window.__ModuleLoader__.load({
             if (data?.ok) {
               setState(data)
               if (data.lastError) setError(data.lastError)
+              evidence.lastState = {
+                sessionId: data.sessionId ?? null,
+                selected: data.selected ?? null,
+                pending: data.pendingRequest !== null && data.pendingRequest !== undefined,
+                effective: data.effective?.level ?? null,
+                ready: data.effective?.ready === true,
+              }
             } else {
               setState(data?.state ?? null)
               setError(data?.error ?? '读取执行权限失败')
+              evidence.lastError = data?.error ?? 'state rejected'
             }
+            evidence.loads += 1
           } catch (err) {
             if (aliveRef.current) setError(err?.message ?? String(err))
+            evidence.lastError = err?.message ?? String(err)
           }
-        }, [])
+        }, [sessionId])
 
         React.useEffect(() => {
           aliveRef.current = true
+          setState(null)
           void load()
           const timer = setInterval(() => {
             if (!aliveRef.current) return
@@ -288,7 +308,7 @@ window.__ModuleLoader__.load({
             window.removeEventListener('focus', onFocus)
             document.removeEventListener('visibilitychange', onFocus)
           }
-        }, [load])
+        }, [load, sessionId])
 
         React.useEffect(() => {
           if (!open) return undefined
@@ -320,7 +340,7 @@ window.__ModuleLoader__.load({
           setBusy(level.id)
           setError(null)
           try {
-            await post('/exec-privilege/level', { level: level.id })
+            await post('/exec-privilege/level', { level: level.id, sessionId })
             setOpen(false)
             return true
           } catch (err) {
@@ -340,6 +360,7 @@ window.__ModuleLoader__.load({
           try {
             await post('/exec-privilege/request', {
               level: level.id,
+              sessionId,
               reason: pick(
                 lang,
                 '用户在「执行权限」菜单中选择了该等级。',
@@ -365,6 +386,7 @@ window.__ModuleLoader__.load({
             await post('/exec-privilege/decision', {
               requestId: request.id,
               decision: allow ? 'allow' : 'deny',
+              sessionId,
             })
             setOpen(false)
             return true
@@ -806,11 +828,16 @@ window.__ModuleLoader__.load({
             )
           : null
 
-        const portalTarget = typeof document === 'undefined' ? null : document.body
-        const pendingLayer =
-          pendingModal && portalTarget && ReactDOM?.createPortal
-            ? ReactDOM.createPortal(pendingModal, portalTarget)
-            : pendingModal
+        // Prefer the host's document portal; fall back to createPortal for an
+        // older host that does not expose it, and to in-tree rendering only as
+        // a last resort.
+        const pendingLayer = pendingModal === null
+          ? null
+          : Portal !== null
+            ? h(Portal, null, pendingModal)
+            : typeof document !== 'undefined' && ReactDOM?.createPortal
+              ? ReactDOM.createPortal(pendingModal, document.body)
+              : pendingModal
 
         return h(
           'div',
@@ -823,6 +850,13 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      const evidence = {
+        loaded: false,
+        portal: false,
+        loads: 0,
+        lastState: null,
+        lastError: null,
+      }
       ctx.effect(() => ensureStyles(), 'exec-privilege: surfaces')
       ctx.slots.inject('conversation.input.left', () =>
         ctx.slots.register(
@@ -832,9 +866,37 @@ window.__ModuleLoader__.load({
             order: 5,
             label: '执行权限',
           },
-          makeExecPrivilege(ctx),
+          makeExecPrivilege(ctx, evidence),
         ),
       )
+      evidence.loaded = true
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['cordisInspect'], (scope) => {
+          scope.effect(() => scope.cordisInspect.register({
+            manifest: {
+              id: 'ExecPrivilege',
+              description: 'Read-only execution-privilege control status for upgrade checks.',
+              methods: [{
+                name: 'status',
+                description: 'Report the control seat, the host portal, and the last state response.',
+                inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+                outputSchema: { description: 'JSON data owned by this inspect provider.' },
+              }],
+            },
+            query(method) {
+              if (method !== 'status') throw new Error(`unknown ExecPrivilege inspect method "${method}"`)
+              return {
+                plugin: '@local/dsh-exec-privilege',
+                loaded: evidence.loaded,
+                portal: evidence.portal,
+                loads: evidence.loads,
+                lastState: evidence.lastState,
+                lastError: evidence.lastError,
+              }
+            },
+          }), 'exec-privilege: inspect provider')
+        })
+      }
     }
 
     return {

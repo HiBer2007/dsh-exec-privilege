@@ -1,15 +1,18 @@
 {
   "name": "@local/dsh-exec-privilege",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Execution-privilege selector for DSH Desktop: normal user, administrator, SYSTEM, TrustedInstaller.",
+  "description": "Per-Session execution-privilege selector for DSH Desktop: normal user, administrator, SYSTEM, TrustedInstaller.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/HiBer2007/dsh-exec-privilege.git"
   },
   "homepage": "https://github.com/HiBer2007/dsh-exec-privilege#readme",
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
   "exports": {
     ".": "./index.js",
     "./fs": "./fs.js",

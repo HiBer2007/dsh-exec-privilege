@@ -1,15 +1,11 @@
-# Execution privilege selector: replace the shipped fs/shell providers with
-# privilege-routing subclasses that keep the same sandbox policy seam.
-- id: fs-sandbox
-  disabled: true
-- id: pwsh-sandbox
-  disabled: true
+# Execution privilege selector.
+#
+# This row decorates the LIVE `ctx.fs` and `ctx.shell` services in place. It
+# deliberately does NOT disable `fs-sandbox` / `pwsh-sandbox` and does NOT insert
+# replacement providers: replacing a core provider makes the Host dispose the
+# whole filesystem/shell service while the profile recomposes, which also
+# disposes every Session that depends on it ("the session manager is killed").
 - insert:
     - id: exec-privilege
       name: '@local/dsh-exec-privilege'
       config: {}
-    - id: fs-privileged
-      name: '@local/dsh-exec-privilege/fs'
-    - id: shell-privileged
-      name: '@local/dsh-exec-privilege/shell'
-      disabled: !!js process.platform !== 'win32'

@@ -1,9 +1,9 @@
 # dsh-exec-privilege
 
-> **本地 fork（0.1.1-zhsurfaces）**：本副本基于 HiBer2007/dsh-exec-privilege v0.1.1，
-> 只改了 `client.js` 的外观层，提权与沙箱逻辑未动。修复内容见文末
-> 「本地修改：窗口表面」一节 —— 原版的下拉菜单与确认框在壁纸 / 玻璃皮肤下会变成
-> 纯透明，文字直接压在页面内容上。
+> **0.2.0（DSH 0.3）**：选择改为**按会话**保存；安装时不再禁用
+> `fs-sandbox` / `pwsh-sandbox`，而是原地装饰运行中的 `ctx.fs` / `ctx.shell`，
+> 因此重载插件不会把会话管理器连同会话一起拆掉。确认框改用宿主
+> `useDocumentPortal()` 挂到应用文档，窗口居中而不是输入框居中。
 
 给 DSH Desktop 加一个「执行权限」选择器：模型发起的文件修改、终端等工具可以明确地以
 **普通用户 / 管理员 / SYSTEM / TrustedInstaller** 身份执行，默认普通用户。按钮位于
@@ -24,37 +24,40 @@
   `danger-full-access`，并同步改写会话的 `sandbox/mode` 事件；工作区写入不再可用，只保留
   **完全权限**和**只读**。客户端菜单与确认框会显示这一提示。切回管理员/普通用户后，
   workspace-write 恢复可选。
+- 选择**按会话**保存：每个会话可以选不同级别，互不影响；未选择过的会话使用
+  **普通用户**。调度器（worker）按级别共享，多个会话选同一级别时复用同一个执行器。
 - 选择会持久化到 `~/.dsh/exec-privilege.json`；重启后**不会静默恢复**任何非普通用户级别：
-  启动时会在专用确认框中询问是否恢复，用户拒绝或超时则保持普通用户。
-- 切换是进程级的：新启动的工具使用新级别，已经在运行的命令继续以旧级别跑完。
+  会话重新出现时，会在专用确认框中询问是否恢复；用户拒绝或超时则该会话保持普通用户。
+- 切换对之后的工具调用生效：已经在运行的命令继续以旧级别跑完。
 - 不再需要高权限时切回「普通用户」即可；执行器退出。
 
 ## 兼容性
 
-- **DSH Desktop 0.2.2-rc.5（2026-12-14 实测）**：`exec-privilege`、`fs-privileged`、
-  `shell-privileged` 三个 Host 条目均 active；专用工具、浏览器 Cookie 鉴权、管理员/普通用户
-  切换、SYSTEM 执行器启动均正常。
-- 0.2.2 新增的 `apply_patch` 使用 `ctx.fs.patchText` / `deleteFile` / `moveFile`。本插件在
-  0.1.1 起把这三个修改操作也路由到所选执行器；否则它们会在 Host 进程里以 DSH 本体权限
-  执行，绕过「普通用户 / SYSTEM / TI」的选择。
+- **DSH Desktop 0.3.0-rc.2（2026-12-15 实测）**：`exec-privilege` Host 行 active；
+  `ctx.fs` / `ctx.shell` 原地路由生效；客户端按钮、宿主 portal 确认框、浏览器 Cookie
+  鉴权、`/exec-privilege/state?sessionId=...` 均正常。
+- 0.3 的 `apply_patch` 使用 `ctx.fs.patchText` / `deleteFile` / `moveFile` /
+  `writeBytes`。本插件把这些修改操作一并路由到所选执行器；否则它们会在 Host 进程里以
+  DSH 本体权限执行，绕过「普通用户 / SYSTEM / TI」的选择。
 
 ## 实现概要
 
 | 组件 | 作用 |
 |---|---|
-| `index.js` | 进程级 `execPrivilege` 服务、级别目录、UAC/计划任务/TI 启动、`/exec-privilege/*` 路由 |
+| `index.js` | `execPrivilege` 服务、按会话的级别表、UAC/计划任务/TI 启动、`/exec-privilege/*` 路由 |
 | `worker.cjs` | 以目标令牌运行的执行器：接受 shell 与 fs 请求，回连 Host 的随机端口 |
-| `fs.js` | 继承 `SandboxedFileSystem`，保留 read-only / workspace-write / full-access 路径策略，把读写转发给执行器 |
-| `shell.js` | 继承 `SandboxPwshExecutor`，保留沙箱 confine/denial 判定，把最终 argv 交给执行器运行 |
+| `fs.js` | 原地装饰运行中的 `SandboxedFileSystem`，保留 read-only / workspace-write / full-access 路径策略，把读写转发给执行器 |
+| `shell.js` | 原地装饰运行中的 `SandboxPwshExecutor`，保留沙箱 confine/denial 判定，把最终 argv 交给执行器运行 |
 | `native.cjs` | Koffi Win32 绑定：SAFER 普通用户令牌、完整性级别、计划任务、TI 服务令牌复制 |
-| `client.js` | composer 按钮、菜单、不可达原因、专用确认框 |
+| `client.js` | composer 按钮、菜单、不可达原因、按会话状态、宿主 portal 确认框 |
 | 专用工具 | `request_exec_privilege`：模型只发起请求，用户在专用确认框中决定 |
 
 ### 提权确认流程
 
 1. 模型调用 `request_exec_privilege({ level, reason })`，工具只创建待确认请求并等待。
-2. 客户端每 3 秒轮询状态，看到 `pendingRequest` 后在页面中央显示专用确认框；用户也可在
-   「执行权限」菜单里选择目标级别，效果相同。
+2. 客户端每 3 秒按 `sessionId` 轮询状态，看到本会话的 `pendingRequest` 后，通过
+   `useDocumentPortal()` 在**整个窗口**中央显示专用确认框；用户也可在「执行权限」菜单里
+   选择目标级别，效果相同。
 3. 用户点「允许」或「拒绝」。`/exec-privilege/decision` 需要浏览器会话 Cookie；模型所在
    的 shell 没有该 Cookie，因此不能自己批准。
 4. 只有批准后 Host 才调用 `setLevel(..., { approvedRequestId })` 启动/切换执行器；拒绝或
@@ -74,9 +77,10 @@ Host 本体不重启、不提权；只有工具执行走目标令牌。这样会
 
 ## 安装
 
-把本目录加入 desktop profile（`link:` 依赖 + bundle）后，Host 会把
-`fs-sandbox` / `pwsh-sandbox` 替换为 `fs-privileged` / `shell-privileged`。
-客户端 bundle 由 profile 的 `dsh.client` 声明自动加载。
+把本目录加入 desktop profile（`link:` 依赖 + bundle）即可。补丁只插入
+`exec-privilege` 这一行，**不会禁用或替换** `fs-sandbox` / `pwsh-sandbox`；插件在
+`apply` 时原地装饰这两个服务，卸载时恢复原方法。客户端 bundle 由 profile 的
+`dsh.client` 声明自动加载。
 
 ## 诊断
 
@@ -140,7 +144,6 @@ Invoke-RestMethod "http://127.0.0.1:<port>/exec-privilege/selftest"
 - **交互态**：hover / active / focus-visible / 选中态改由注入的样式表用
   `--dsw-alias-interactive-bg-hover`、`--dsw-alias-brand-primary` 等令牌表达，
   不再是一堆写死的灰。
-- **位置与键盘**：确认框用 `createPortal` 挂到 `document.body`（祖先若带
+- **位置与键盘**：确认框用宿主的 `useDocumentPortal()` 挂到应用文档（祖先若带
   `backdrop-filter` 会成为 `position: fixed` 的包含块，卡片就会被输入框尺寸裁掉），
-  并按模态行为补上 Esc = 拒绝、进入时焦点落在「拒绝」上。
-
+  因此它在**整个窗口**居中；并按模态行为补上 Esc = 拒绝、进入时焦点落在「拒绝」上。

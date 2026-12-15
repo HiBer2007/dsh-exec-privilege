@@ -13,6 +13,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { findRuntimeDir, loadPackage, pluginDir } from './runtime.js'
+import { installFileRouting } from './fs.js'
+import { installShellRouting } from './shell.js'
 
 const native = createRequire(import.meta.url)('./native.cjs')
 
@@ -495,7 +497,7 @@ class AsyncQueue {
 }
 
 /** Host service and HTTP surface for the selector. */
-export const inject = ['webServer', 'tools', 'sandboxPolicy']
+export const inject = ['webServer', 'tools', 'sandboxPolicy', 'subprocess', 'fs', 'shell']
 
 class ExecPrivilegeService {
   constructor(ctx) {
@@ -507,7 +509,13 @@ class ExecPrivilegeService {
     this.token = undefined
     this.host = undefined
     this.hostLevel = undefined
-    this.selected = 'user'
+    /**
+     * Per-Session selection. A Session that never selected a level inherits
+     * `user`; the Host's own level is never inferred from another Session.
+     */
+    this.levels = new Map()
+    /** Last approved level per Session, re-confirmed after a restart. */
+    this.savedLevels = new Map()
     this.connections = new Map()
     this.starting = new Map()
     this.waiters = new Map()
@@ -515,18 +523,17 @@ class ExecPrivilegeService {
     this.uacFailures = new Map()
     this.configFiles = new Set()
     this.bootstrapFiles = new Set()
-    this.switching = false
+    this.switching = new Set()
     this.lastError = undefined
     this.disposed = false
     this.lastStart = undefined
-    this.pendingRequest = undefined
-    this.pendingDecision = undefined
-    this.pendingTimer = undefined
+    this.pendingRequests = new Map()
+    this.declinedRestore = new Set()
     // SYSTEM/TI workers run in session 0, where the Windows ACL runner used by
     // workspace-write cannot start a process. Those levels therefore run with
     // the sandbox off: workspace-write is coerced to danger-full-access, while
     // read-only remains available.
-    this.noWorkspaceSandbox = false
+    this.noWorkspaceSandboxSessions = new Set()
     this.rawResolve = undefined
     this.setSandboxMode = undefined
     this.ready = this.init()
@@ -569,7 +576,6 @@ class ExecPrivilegeService {
       // The UI still renders; only `user` is meaningful outside Windows.
       this.host = { userName: process.env.USER ?? 'user', integrity: 'User', groups: [] }
       this.hostLevel = 'user'
-      this.selected = 'user'
       return
     }
     this.host = native.inspectToken(this.runtimeDir)
@@ -590,30 +596,19 @@ class ExecPrivilegeService {
     })
     this.port = this.server.address().port
     this.token = randomBytes(32).toString('hex')
-    // Never silently restore a non-default level. The saved choice only
-    // creates a dedicated confirmation request; the user decides after the
-    // restart. This also makes a forged persistence file harmless: it can at
-    // most ask, not elevate.
-    const saved = this.readPersistedLevel()
-    this.selected = 'user'
+    // Never silently restore a non-default level. Saved per-Session choices
+    // only create a dedicated confirmation request when that Session becomes
+    // live; the user decides. A forged persistence file can at most ask, never
+    // elevate.
+    this.savedLevels = this.readPersistedLevels()
+    this.levels.clear()
     const startUserWorker = () => {
       if (this.hostLevel === 'user') return
       void this.ensureWorker('user').catch((error) => {
         this.lastError = `默认普通用户执行器启动失败：${errorText(error)}`
       })
     }
-    if (saved !== undefined && saved !== 'user' && LEVEL_BY_ID.has(saved)) {
-      this.pendingRestore = saved
-      this.lastError = `上次选择的「${LEVEL_BY_ID.get(saved)?.labelZh ?? saved}」需要重新确认；当前已回到普通用户`
-      startUserWorker()
-      this.createPendingRequest(
-        saved,
-        `上次使用的是「${LEVEL_BY_ID.get(saved)?.labelZh ?? saved}」，是否在本次启动恢复？`,
-        'restore',
-      )
-    } else {
-      startUserWorker()
-    }
+    startUserWorker()
   }
 
   persistenceFile() {
@@ -621,20 +616,36 @@ class ExecPrivilegeService {
     return join(home, 'exec-privilege.json')
   }
 
-  readPersistedLevel() {
+  readPersistedLevels() {
     try {
       const value = JSON.parse(fs.readFileSync(this.persistenceFile(), 'utf8'))
-      return typeof value?.selected === 'string' && LEVEL_BY_ID.has(value.selected) ? value.selected : undefined
+      const saved = new Map()
+      const add = (source) => {
+        if (source === null || typeof source !== 'object' || Array.isArray(source)) return
+        for (const [sessionId, level] of Object.entries(source)) {
+          if (typeof level === 'string' && LEVEL_BY_ID.has(level)) saved.set(sessionId, level)
+        }
+      }
+      // Active choices from the previous process must be re-confirmed, so they
+      // become saved choices and `levels` starts empty.
+      add(value?.selectedBySession)
+      add(value?.savedBySession)
+      return saved
     } catch {
-      return undefined
+      return new Map()
     }
   }
 
-  persistLevel(level) {
+  persistLevels() {
     try {
       const file = this.persistenceFile()
       fs.mkdirSync(dirname(file), { recursive: true })
-      fs.writeFileSync(file, JSON.stringify({ selected: level, updatedAt: nowIso() }, null, 2))
+      fs.writeFileSync(file, JSON.stringify({
+        version: 2,
+        selectedBySession: Object.fromEntries(this.levels),
+        savedBySession: Object.fromEntries(this.savedLevels),
+        updatedAt: nowIso(),
+      }, null, 2))
     } catch {}
   }
 
@@ -659,6 +670,13 @@ class ExecPrivilegeService {
     this.disposed = true
     for (const connection of this.connections.values()) void connection.shutdown('service disposed')
     this.connections.clear()
+    for (const entry of this.pendingRequests.values()) {
+      clearTimeout(entry.timer)
+      entry.deferred.resolve({ approved: false, message: '执行权限服务已停止' })
+    }
+    this.pendingRequests.clear()
+    this.switching.clear()
+    this.noWorkspaceSandboxSessions.clear()
     for (const launch of this.launched.values()) {
       try {
         launch.close()
@@ -682,12 +700,62 @@ class ExecPrivilegeService {
     this.bootstrapFiles.clear()
   }
 
-  needsWorker() {
-    return this.selected !== this.hostLevel
+  /** The Session whose tool call is currently executing, if any. */
+  currentSessionId() {
+    try {
+      const agent = this.ctx.get('agents')?.currentInitiator?.()
+      return typeof agent?.id === 'string' ? agent.id : undefined
+    } catch {
+      return undefined
+    }
   }
 
-  selectedConnection() {
-    return this.connections.get(this.selected)
+  /** The selected level for one Session; unset Sessions inherit the safe default. */
+  selectedFor(sessionId) {
+    if (typeof sessionId === 'string' && sessionId !== '' && this.levels.has(sessionId)) {
+      return this.levels.get(sessionId)
+    }
+    return 'user'
+  }
+
+  /** The selected level for a Session id or a policy carrying `sessionId`. */
+  levelFor(sessionIdOrPolicy) {
+    const sessionId = typeof sessionIdOrPolicy === 'string'
+      ? sessionIdOrPolicy
+      : sessionIdOrPolicy?.sessionId
+    return this.selectedFor(sessionId)
+  }
+
+  /** The live Agent for one Session, when it is still mounted. */
+  agentFor(sessionId) {
+    try {
+      return this.ctx.get('agents')?.get?.(sessionId)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Ask about one Session's saved elevated level, once, when that Session is
+   * live. No request is created for the Host's own level or an unreachable
+   * target, and a denial retires the saved choice.
+   */
+  maybeRestore(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (this.disposed) return
+    const saved = this.savedLevels.get(sessionId)
+    if (saved === undefined || saved === 'user' || saved === this.hostLevel) return
+    if (this.levels.has(sessionId)) return
+    if (this.declinedRestore.has(sessionId)) return
+    if (this.pendingRequests.has(sessionId)) return
+    if (!this.capabilities()[saved]?.reachable) return
+    this.createPendingRequest(
+      sessionId,
+      saved,
+      `上次使用的是「${LEVEL_BY_ID.get(saved)?.labelZh ?? saved}」，是否在本次启动恢复？`,
+      'restore',
+    )
+    this.lastError = `上次选择的「${LEVEL_BY_ID.get(saved)?.labelZh ?? saved}」需要重新确认；当前已回到普通用户`
   }
 
   onConnectionClosed(connection) {
@@ -1055,9 +1123,10 @@ class ExecPrivilegeService {
     }
   }
 
-  levelsView() {
+  levelsView(sessionId) {
     const capabilities = this.capabilities()
-    const currentRank = this.rankOf(this.selected)
+    const current = this.selectedFor(sessionId)
+    const currentRank = this.rankOf(current)
     return LEVELS.filter((level) => level.id !== 'root' || process.platform !== 'win32' ? true : true).map((level) => {
       const capability = capabilities[level.id] ?? { reachable: false, reasonZh: '未知权限', reasonEn: 'Unknown level' }
       const connection = this.connections.get(level.id)
@@ -1069,8 +1138,8 @@ class ExecPrivilegeService {
         reasonEn: capability.reasonEn ?? '',
         needsElevation: capability.needsElevation === true,
         needsConsent: level.rank > currentRank,
-        selected: level.id === this.selected,
-        active: level.id === this.selected && (direct || (connection !== undefined && !connection.closed)),
+        selected: level.id === current,
+        active: level.id === current && (direct || (connection !== undefined && !connection.closed)),
         direct,
         worker: connection !== undefined && !connection.closed
           ? { pid: connection.pid, identity: connection.identity, connectedAt: connection.connectedAt }
@@ -1079,21 +1148,22 @@ class ExecPrivilegeService {
     })
   }
 
-  effective() {
-    if (this.selected === this.hostLevel) {
+  effective(sessionId) {
+    const current = this.selectedFor(sessionId)
+    if (current === this.hostLevel) {
       return {
-        level: this.selected,
+        level: current,
         direct: true,
         ready: true,
         identity: this.host,
       }
     }
-    const connection = this.connections.get(this.selected)
+    const connection = this.connections.get(current)
     if (connection === undefined || connection.closed) {
-      return { level: this.selected, direct: false, ready: false, identity: null }
+      return { level: current, direct: false, ready: false, identity: null }
     }
     return {
-      level: this.selected,
+      level: current,
       direct: false,
       ready: true,
       pid: connection.pid,
@@ -1101,39 +1171,49 @@ class ExecPrivilegeService {
     }
   }
 
-  state() {
+  state(sessionId) {
+    const session = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+    if (session !== undefined) this.maybeRestore(session)
     // The 3s client poll is also a cheap safety net: if a workspace-write
-    // event slipped past the observer, correct the session projection before
+    // event slipped past the observer, correct THIS Session's projection before
     // reporting the selector state.
-    if (this.noWorkspaceSandbox) this.enforceNoWorkspaceSandbox()
+    if (session !== undefined && this.noWorkspaceSandboxSessions.has(session)) {
+      this.enforceSession(this.agentFor(session)?.session)
+    }
+    const current = this.selectedFor(session)
+    const pending = session === undefined ? undefined : this.pendingRequests.get(session)
     const snapshot = {
       ok: true,
       platform: process.platform,
       generatedAt: nowIso(),
+      sessionId: session ?? null,
       host: {
         level: this.hostLevel ?? 'user',
         identity: this.host ?? null,
       },
-      selected: this.selected,
-      pendingRestore: this.pendingRestore ?? null,
-      pendingRequest: this.pendingRequest === undefined
+      selected: current,
+      pendingRestore: session !== undefined && !this.levels.has(session)
+        ? this.savedLevels.get(session) ?? null
+        : null,
+      pendingRequest: pending === undefined
         ? null
         : {
-            id: this.pendingRequest.id,
-            level: this.pendingRequest.level,
-            reason: this.pendingRequest.reason,
-            source: this.pendingRequest.source,
-            createdAt: this.pendingRequest.createdAt,
+            id: pending.request.id,
+            level: pending.request.level,
+            reason: pending.request.reason,
+            source: pending.request.source,
+            createdAt: pending.request.createdAt,
           },
-      effective: this.effective(),
-      switching: this.switching,
+      effective: this.effective(session),
+      switching: session !== undefined && this.switching.has(session),
+      noWorkspaceSandbox: session !== undefined && this.noWorkspaceSandboxSessions.has(session),
       starting: [...this.starting.keys()],
       lastError: this.lastError ?? null,
-      levels: this.levelsView(),
+      levels: this.levelsView(session),
       port: this.port ?? null,
     }
     try {
-      const marker = `${snapshot.host.level}|${snapshot.selected}|${snapshot.effective.ready}|${snapshot.effective.direct}|${snapshot.host.identity?.integrity ?? '?'}`
+      const marker = `${snapshot.host.level}|${snapshot.sessionId}|${snapshot.selected}|${snapshot.effective.ready}|${snapshot.effective.direct}|${snapshot.host.identity?.integrity ?? '?'}`
       if (this.lastStateMarker !== marker) {
         this.lastStateMarker = marker
         fs.appendFileSync(join(CONFIG_DIR, 'state.log'), `${nowIso()} ${marker}\n`)
@@ -1148,7 +1228,7 @@ class ExecPrivilegeService {
    * preset UI writes, so the permission button reflects the real policy.
    */
   enforceSession(session) {
-    if (!this.noWorkspaceSandbox || session === undefined) return
+    if (session === undefined || !this.noWorkspaceSandboxSessions.has(session.id)) return
     const policy = this.ctx.get('sandboxPolicy')
     if (policy === undefined) return
     let mode
@@ -1170,11 +1250,17 @@ class ExecPrivilegeService {
   enforceNoWorkspaceSandbox() {
     const agents = this.ctx.get('agents')
     const live = typeof agents?.list === 'function' ? agents.list() : []
-    for (const agent of live) this.enforceSession(agent?.session)
+    for (const agent of live) {
+      if (this.noWorkspaceSandboxSessions.has(agent?.session?.id)) this.enforceSession(agent.session)
+    }
   }
 
   async setLevel(level, options = {}) {
     await this.ready
+    const sessionId = options.sessionId ?? this.currentSessionId()
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      throw new Error('切换执行权限需要一个会话')
+    }
     const descriptor = LEVEL_BY_ID.get(level)
     if (descriptor === undefined) throw new Error(`未知执行权限：${level}`)
     const capabilities = this.capabilities()
@@ -1185,51 +1271,68 @@ class ExecPrivilegeService {
     // Any privilege increase must carry the id of a request the user approved
     // in the dedicated confirmation surface. A model tool call cannot forge it;
     // the sole path to a decision is the cookie-authenticated browser route.
-    if (descriptor.rank > this.rankOf(this.selected) && typeof options.approvedRequestId !== 'string') {
+    const current = this.selectedFor(sessionId)
+    if (descriptor.rank > this.rankOf(current) && typeof options.approvedRequestId !== 'string') {
       throw new Error('提升执行权限必须由用户在专用确认中批准')
     }
-    if (this.switching) throw new Error('正在切换执行权限，请稍候')
-    if (level === this.selected) {
+    if (this.switching.has(sessionId)) throw new Error('正在切换执行权限，请稍候')
+    if (level === current) {
       if (level === 'system' || level === 'trustedinstaller') {
-        this.noWorkspaceSandbox = true
+        this.noWorkspaceSandboxSessions.add(sessionId)
         this.enforceNoWorkspaceSandbox()
       }
-      if (level === this.hostLevel) return this.state()
+      this.levels.set(sessionId, level)
+      this.savedLevels.set(sessionId, level)
+      this.declinedRestore.delete(sessionId)
+      this.persistLevels()
+      if (level === this.hostLevel) return this.state(sessionId)
       await this.ensureWorker(level)
-      return this.state()
+      return this.state(sessionId)
     }
-    this.switching = true
+    this.switching.add(sessionId)
     this.lastError = undefined
     try {
       if (level !== this.hostLevel) await this.ensureWorker(level)
       const bypassSandbox = level === 'system' || level === 'trustedinstaller'
-      this.noWorkspaceSandbox = bypassSandbox
-      if (bypassSandbox) this.enforceNoWorkspaceSandbox()
-      this.selected = level
-      this.pendingRestore = undefined
-      this.persistLevel(level)
-      for (const id of [...this.connections.keys()]) {
-        if (id === level) continue
-        if (level === 'trustedinstaller' && id === 'system') continue
-        const connection = this.connections.get(id)
-        this.connections.delete(id)
-        await connection?.shutdown('replaced')
-      }
-      return this.state()
+      if (bypassSandbox) this.noWorkspaceSandboxSessions.add(sessionId)
+      else this.noWorkspaceSandboxSessions.delete(sessionId)
+      this.levels.set(sessionId, level)
+      this.savedLevels.set(sessionId, level)
+      this.declinedRestore.delete(sessionId)
+      if (bypassSandbox) this.enforceSession(this.agentFor(sessionId)?.session)
+      this.persistLevels()
+      await this.releaseUnusedConnections()
+      return this.state(sessionId)
     } catch (error) {
       this.lastError = errorText(error)
       throw error
     } finally {
-      this.switching = false
+      this.switching.delete(sessionId)
     }
   }
 
-  async fsNeedsWorker() {
-    return this.needsWorker()
+  /**
+   * Close workers no live Session uses. The `user` worker stays because it is
+   * the default for Sessions that never selected a level and for agentless
+   * file reads; a SYSTEM worker stays while a TI worker still needs it.
+   */
+  async releaseUnusedConnections() {
+    const used = new Set(['user'])
+    for (const level of this.levels.values()) used.add(level)
+    if (used.has('trustedinstaller')) used.add('system')
+    used.delete(this.hostLevel)
+    for (const [id, connection] of [...this.connections]) {
+      if (used.has(id)) continue
+      this.connections.delete(id)
+      await connection.shutdown('unused')
+    }
   }
 
-  async fsRequest(op, payload) {
-    const level = this.selected
+  async fsNeedsWorker(sessionId) {
+    return this.levelFor(sessionId) !== this.hostLevel
+  }
+
+  async fsRequest(level, op, payload) {
     if (level === this.hostLevel) throw new Error('exec-privilege: direct filesystem path does not use a worker')
     let connection = this.connections.get(level)
     if (connection === undefined || connection.closed) connection = await this.ensureWorker(level)
@@ -1237,15 +1340,14 @@ class ExecPrivilegeService {
     return connection.request(op, payload, 120000)
   }
 
-  async fsStreamText(target) {
-    const level = this.selected
-    const connection = this.connections.get(level)
+  async fsStreamText(level, target) {
+    let connection = this.connections.get(level)
+    if (connection === undefined || connection.closed) connection = await this.ensureWorker(level)
     if (connection === undefined || connection.closed) throw new Error('执行权限执行器尚未就绪')
     return connection.streamText(target)
   }
 
-  async fsWatch(target, changed) {
-    const level = this.selected
+  async fsWatch(level, target, changed) {
     let connection = this.connections.get(level)
     if (connection === undefined || connection.closed) connection = await this.ensureWorker(level)
     if (connection === undefined || connection.closed) throw new Error('执行权限执行器尚未就绪')
@@ -1265,11 +1367,11 @@ class ExecPrivilegeService {
     }
   }
 
-  spawnShell(request, realSubprocess) {
-    if (this.selected === this.hostLevel) return realSubprocess.spawn(request)
-    const connection = this.connections.get(this.selected)
+  spawnShell(request, realSubprocess, level) {
+    if (level === this.hostLevel) return realSubprocess.spawn(request)
+    const connection = this.connections.get(level)
     if (connection === undefined || connection.closed) {
-      throw new Error(`执行权限「${LEVEL_BY_ID.get(this.selected)?.labelZh ?? this.selected}」执行器尚未就绪`)
+      throw new Error(`执行权限「${LEVEL_BY_ID.get(level)?.labelZh ?? level}」执行器尚未就绪`)
     }
     return connection.spawnShell(request)
   }
@@ -1292,62 +1394,66 @@ class ExecPrivilegeService {
     return true
   }
 
-  createPendingRequest(level, reason, source) {
+  createPendingRequest(sessionId, level, reason, source) {
     const deferred = Promise.withResolvers()
     const request = {
       id: randomUUID(),
       level,
       reason: String(reason ?? '').slice(0, 2000),
       source,
+      sessionId,
       createdAt: nowIso(),
     }
-    this.clearPending({ approved: false, message: '请求已被新的请求取代' })
-    this.pendingRequest = request
-    this.pendingDecision = deferred
-    this.pendingTimer = setTimeout(() => {
+    this.clearPending(sessionId, { approved: false, message: '请求已被新的请求取代' })
+    const timer = setTimeout(() => {
       void this.decide(request.id, false).catch(() => {})
     }, 5 * 60 * 1000)
-    this.pendingTimer.unref?.()
+    timer.unref?.()
+    this.pendingRequests.set(sessionId, { request, deferred, timer })
     return { request, decision: deferred.promise }
   }
 
-  clearPending(result) {
-    const deferred = this.pendingDecision
-    this.pendingRequest = undefined
-    this.pendingDecision = undefined
-    if (this.pendingTimer !== undefined) {
-      clearTimeout(this.pendingTimer)
-      this.pendingTimer = undefined
-    }
-    deferred?.resolve(result)
+  clearPending(sessionId, result) {
+    const entry = this.pendingRequests.get(sessionId)
+    if (entry === undefined) return
+    this.pendingRequests.delete(sessionId)
+    clearTimeout(entry.timer)
+    entry.deferred.resolve(result)
   }
 
-  async requestElevation(level, reason, source, signal) {
+  async requestElevation(level, reason, source, signal, sessionIdArg) {
     await this.ready
+    const sessionId = sessionIdArg ?? this.currentSessionId()
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      throw new Error('提权请求需要一个发起它的会话')
+    }
     const descriptor = LEVEL_BY_ID.get(level)
     if (descriptor === undefined) throw new Error(`未知执行权限：${level}`)
     const capability = this.capabilities()[level]
     if (!capability?.reachable) {
       throw new Error(capability?.reasonZh || `执行权限「${descriptor.labelZh}」当前不可达`)
     }
-    if (level === this.selected) {
-      if (this.effective().ready) return { already: true, approved: true, message: `当前已经是「${descriptor.labelZh}」` }
-      await this.setLevel(level)
+    const current = this.selectedFor(sessionId)
+    if (level === current) {
+      if (this.effective(sessionId).ready) return { already: true, approved: true, message: `当前已经是「${descriptor.labelZh}」` }
+      await this.setLevel(level, { sessionId })
       return { already: true, approved: true, message: `已重新连接「${descriptor.labelZh}」` }
     }
-    if (descriptor.rank <= this.rankOf(this.selected)) {
-      await this.setLevel(level)
+    if (descriptor.rank <= this.rankOf(current)) {
+      await this.setLevel(level, { sessionId })
       return { already: false, approved: true, message: `已切换到「${descriptor.labelZh}」` }
     }
-    const { request, decision } = this.createPendingRequest(level, reason, source)
+    const { request, decision } = this.createPendingRequest(sessionId, level, reason, source)
     if (signal?.aborted === true) {
-      this.clearPending({ approved: false, message: '请求已取消' })
+      this.clearPending(sessionId, { approved: false, message: '请求已取消' })
       return { already: false, approved: false, message: '请求已取消' }
     }
     return await new Promise((resolve) => {
       let settled = false
       const onAbort = () => {
-        if (this.pendingRequest?.id === request.id) this.clearPending({ approved: false, message: '请求已取消' })
+        if (this.pendingRequests.get(sessionId)?.request.id === request.id) {
+          this.clearPending(sessionId, { approved: false, message: '请求已取消' })
+        }
         finish({ already: false, approved: false, message: '请求已取消' })
       }
       const finish = (value) => {
@@ -1362,20 +1468,23 @@ class ExecPrivilegeService {
   }
 
   async decide(requestId, allow) {
-    const request = this.pendingRequest
-    if (request === undefined || request.id !== requestId) throw new Error('没有匹配的待确认请求')
-    const deferred = this.pendingDecision
-    // Hide the prompt before applying so the UI locks immediately.
-    this.pendingRequest = undefined
-    this.pendingDecision = undefined
-    if (this.pendingTimer !== undefined) {
-      clearTimeout(this.pendingTimer)
-      this.pendingTimer = undefined
+    let matched
+    for (const [sessionId, entry] of this.pendingRequests) {
+      if (entry.request.id === requestId) {
+        matched = { sessionId, entry }
+        break
+      }
     }
+    if (matched === undefined) throw new Error('没有匹配的待确认请求')
+    const { sessionId, entry } = matched
+    const { request, deferred } = entry
+    // Hide the prompt before applying so the UI locks immediately.
+    this.pendingRequests.delete(sessionId)
+    clearTimeout(entry.timer)
     let result
     try {
       if (allow === true) {
-        await this.setLevel(request.level, { approvedRequestId: request.id })
+        await this.setLevel(request.level, { approvedRequestId: request.id, sessionId })
         result = {
           approved: true,
           level: request.level,
@@ -1383,8 +1492,10 @@ class ExecPrivilegeService {
         }
       } else {
         if (request.source === 'restore') {
-          this.pendingRestore = undefined
+          this.savedLevels.delete(sessionId)
+          this.declinedRestore.add(sessionId)
           this.lastError = undefined
+          this.persistLevels()
         }
         result = { approved: false, level: request.level, message: '用户拒绝了执行权限提升' }
       }
@@ -1392,7 +1503,7 @@ class ExecPrivilegeService {
       this.lastError = errorText(error)
       result = { approved: false, level: request.level, message: errorText(error) }
     }
-    deferred?.resolve(result)
+    deferred.resolve(result)
     return result
   }
 
@@ -1400,7 +1511,9 @@ class ExecPrivilegeService {
     if (this.rejectUnauthorized(request, response)) return
     try {
       await this.ready
-      const body = JSON.stringify(this.state())
+      const url = new URL(request.url ?? '/exec-privilege/state', 'http://127.0.0.1')
+      const sessionId = url.searchParams.get('sessionId') || this.currentSessionId()
+      const body = JSON.stringify(this.state(sessionId))
       response.statusCode = 200
       response.setHeader('content-type', 'application/json; charset=utf-8')
       response.setHeader('cache-control', 'no-store')
@@ -1434,24 +1547,27 @@ class ExecPrivilegeService {
         return
       }
       const level = String(payload.level ?? '')
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId !== ''
+        ? payload.sessionId
+        : this.currentSessionId()
       const descriptor = LEVEL_BY_ID.get(level)
       if (descriptor === undefined) {
-        send(200, { ok: false, error: `未知执行权限：${level}`, state: this.state() })
+        send(200, { ok: false, error: `未知执行权限：${level}`, state: this.state(sessionId) })
         return
       }
-      if (descriptor.rank > this.rankOf(this.selected)) {
+      if (descriptor.rank > this.rankOf(this.selectedFor(sessionId))) {
         send(403, {
           ok: false,
           error: '提升执行权限必须经过专用确认；请使用 /exec-privilege/request 与 /exec-privilege/decision',
-          state: this.state(),
+          state: this.state(sessionId),
         })
         return
       }
       try {
-        await this.setLevel(level)
-        send(200, { ok: true, state: this.state() })
+        await this.setLevel(level, { sessionId })
+        send(200, { ok: true, state: this.state(sessionId) })
       } catch (error) {
-        send(200, { ok: false, error: errorText(error), state: this.state() })
+        send(200, { ok: false, error: errorText(error), state: this.state(sessionId) })
       }
     } catch (error) {
       send(500, { ok: false, error: errorText(error), state: this.state() })
@@ -1474,23 +1590,26 @@ class ExecPrivilegeService {
       const body = await readRequestBody(request)
       const payload = body.trim() ? JSON.parse(body) : {}
       const level = String(payload.level ?? '')
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId !== ''
+        ? payload.sessionId
+        : this.currentSessionId()
       const descriptor = LEVEL_BY_ID.get(level)
       if (descriptor === undefined) {
-        send(200, { ok: false, error: `未知执行权限：${level}`, state: this.state() })
+        send(200, { ok: false, error: `未知执行权限：${level}`, state: this.state(sessionId) })
         return
       }
       const capability = this.capabilities()[level]
       if (!capability?.reachable) {
-        send(200, { ok: false, error: capability?.reasonZh || `执行权限「${descriptor.labelZh}」当前不可达`, state: this.state() })
+        send(200, { ok: false, error: capability?.reasonZh || `执行权限「${descriptor.labelZh}」当前不可达`, state: this.state(sessionId) })
         return
       }
-      if (descriptor.rank <= this.rankOf(this.selected)) {
-        await this.setLevel(level)
-        send(200, { ok: true, state: this.state() })
+      if (descriptor.rank <= this.rankOf(this.selectedFor(sessionId))) {
+        await this.setLevel(level, { sessionId })
+        send(200, { ok: true, state: this.state(sessionId) })
         return
       }
-      this.createPendingRequest(level, String(payload.reason ?? ''), 'ui')
-      send(200, { ok: true, pending: true, state: this.state() })
+      this.createPendingRequest(sessionId, level, String(payload.reason ?? ''), 'ui')
+      send(200, { ok: true, pending: true, state: this.state(sessionId) })
     } catch (error) {
       send(500, { ok: false, error: errorText(error), state: this.state() })
     }
@@ -1513,8 +1632,11 @@ class ExecPrivilegeService {
       const payload = body.trim() ? JSON.parse(body) : {}
       const requestId = String(payload.requestId ?? '')
       const allow = payload.decision === 'allow'
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId !== ''
+        ? payload.sessionId
+        : this.currentSessionId()
       const result = await this.decide(requestId, allow)
-      send(200, { ok: true, result, state: this.state() })
+      send(200, { ok: true, result, state: this.state(sessionId) })
     } catch (error) {
       send(200, { ok: false, error: errorText(error), state: this.state() })
     }
@@ -1535,12 +1657,14 @@ class ExecPrivilegeService {
     if (this.rejectUnauthorized(request, response)) return
     try {
       const url = new URL(request.url ?? '/exec-privilege/selftest', 'http://127.0.0.1')
+      const sessionId = url.searchParams.get('sessionId') || this.currentSessionId()
+      const current = this.selectedFor(sessionId)
       const requestedLevel = url.searchParams.get('level')
-      if (requestedLevel !== null && requestedLevel !== '' && requestedLevel !== this.selected) {
+      if (requestedLevel !== null && requestedLevel !== '' && requestedLevel !== current) {
         send(403, {
           ok: false,
           error: 'the selftest may not switch levels; use the dedicated confirmation flow first',
-          state: this.state(),
+          state: this.state(sessionId),
         })
         return
       }
@@ -1548,7 +1672,7 @@ class ExecPrivilegeService {
       const fsService = this.ctx.get('fs')
       const shellService = this.ctx.get('shell')
       if (fsService === undefined || shellService === undefined) {
-        send(503, { ok: false, error: 'ctx.fs / ctx.shell are unavailable', state: this.state() })
+        send(503, { ok: false, error: 'ctx.fs / ctx.shell are unavailable', state: this.state(sessionId) })
         return
       }
       const base = join(CONFIG_DIR, 'selftest')
@@ -1557,19 +1681,19 @@ class ExecPrivilegeService {
       const workspaceRoot = url.searchParams.get('workspace') || base
       const target = await fsService.resolve(`selftest-${process.pid}-${Date.now()}.txt`, { cwd: base })
       const content = `selftest ${new Date().toISOString()}\n`
-      const write = await fsService.writeText(target, content, { kind: 'createIfAbsent' }, undefined)
+      const write = await fsService.writeText(target, content, { kind: 'createIfAbsent' }, undefined, { mode: sandboxMode, workspaceRoot, sessionId })
       const read = await fsService.readText(target, undefined)
       const listing = await fsService.listDir(await fsService.resolve('.', { cwd: base }), undefined)
       const execution = await shellService.execute(shellService.resolve({
         command: 'whoami /user /groups /fo list',
         workdir: workspaceRoot,
-        sandboxPolicy: { mode: sandboxMode, workspaceRoot },
+        sandboxPolicy: { mode: sandboxMode, workspaceRoot, sessionId },
       }))
       const result = await execution.result()
       send(200, {
         ok: true,
-        level: this.selected,
-        effective: this.effective(),
+        level: current,
+        effective: this.effective(sessionId),
         providers: {
           fs: fsService.constructor?.name,
           shell: shellService.constructor?.name,
@@ -1623,6 +1747,19 @@ export function apply(ctx) {
     unprovide()
   }, 'exec-privilege: service lifecycle')
 
+  // Decorate the live providers in place. Replacing or disabling the shipped
+  // `fs-sandbox` / `pwsh-sandbox` rows would make the Host dispose `ctx.fs` and
+  // `ctx.shell` during installation, which also disposes every Session that
+  // depends on them. These decorators keep the service instances mounted.
+  ctx.effect(() => {
+    const restoreFs = installFileRouting(ctx.fs, service)
+    const restoreShell = installShellRouting(ctx.shell, service, ctx.subprocess)
+    return () => {
+      restoreShell()
+      restoreFs()
+    }
+  }, 'exec-privilege: route fs and shell in place')
+
   // Keep the workspace-write option out of SYSTEM/TI sessions. The permission
   // preset writes the same `sandbox/mode` event, so coercing the resolved
   // policy and the session event keeps the button and the execution in sync.
@@ -1635,7 +1772,9 @@ export function apply(ctx) {
     try {
       policy.resolve = (request = {}) => {
         const resolved = original(request)
-        if (service.noWorkspaceSandbox && resolved?.mode === 'workspace-write') {
+        const sessionId = request?.session?.id
+        if (sessionId !== undefined && service.noWorkspaceSandboxSessions.has(sessionId)
+          && resolved?.mode === 'workspace-write') {
           return { ...resolved, mode: 'danger-full-access' }
         }
         return resolved
@@ -1649,12 +1788,12 @@ export function apply(ctx) {
     }
   }
   ctx.on('session/event', (session, event) => {
-    if (!service.noWorkspaceSandbox) return
+    if (!service.noWorkspaceSandboxSessions.has(session?.id)) return
     if (event?.type !== 'sandbox/mode' || event.data?.mode !== 'workspace-write') return
     // Let the current commit finish; appending from inside its observer would
     // re-enter the session append guard.
     queueMicrotask(() => {
-      if (!service.noWorkspaceSandbox) return
+      if (!service.noWorkspaceSandboxSessions.has(session?.id)) return
       try {
         service.setSandboxMode?.(session, 'danger-full-access')
       } catch (error) {
@@ -1663,6 +1802,7 @@ export function apply(ctx) {
     })
   })
   ctx.on('agent/created', ({ agent }) => {
+    service.maybeRestore(agent?.session?.id)
     service.enforceSession(agent?.session)
   })
 
@@ -1714,7 +1854,8 @@ export function apply(ctx) {
     async execute(args, exec) {
       const level = String(args.level ?? '')
       const reason = String(args.reason ?? '')
-      const result = await service.requestElevation(level, reason, 'model', exec.signal)
+      const sessionId = exec?.agent?.id
+      const result = await service.requestElevation(level, reason, 'model', exec.signal, sessionId)
       return {
         level,
         approved: result.approved === true,

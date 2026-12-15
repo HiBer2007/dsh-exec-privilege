@@ -352,6 +352,11 @@ async function handleRequest(message) {
         ok(id, await localFs.writeText(message.target, message.content, message.expected, undefined))
         return
       }
+      case 'fs.writeBytes': {
+        const bytes = Buffer.from(String(message.data ?? ''), 'base64')
+        ok(id, await localFs.writeBytes(message.target, bytes, message.expected, undefined))
+        return
+      }
       case 'fs.editText': {
         ok(id, await localFs.editText(message.target, message.edit, message.expected, undefined))
         return

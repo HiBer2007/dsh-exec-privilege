@@ -1,43 +1,77 @@
 // @local/dsh-exec-privilege/shell
 //
-// `ctx.shell` provider that keeps the shipped sandboxed PowerShell executor
-// (policy resolution, ACL confinement argv, denial classification) but spawns
-// the resulting argv inside the selected privilege worker.
-import { findRuntimeDir, loadPackage } from './runtime.js'
+// Non-destructive `ctx.shell` router. It decorates the live
+// `SandboxPwshExecutor` instead of replacing the shipped `pwsh-sandbox` row,
+// because unloading that core provider during installation also tears down the
+// Agents and Sessions that depend on it.
+//
+// The shipped executor still resolves the command, builds the confined argv,
+// applies the sandbox policy, and classifies denials. Only the final spawn is
+// forwarded to the privilege worker when the calling Session selected a worker
+// level.
+import { findRuntimeDir } from './runtime.js'
 
 const runtimeDir = findRuntimeDir()
 if (!runtimeDir) throw new Error('exec-privilege/shell: cannot locate the DSH runtime directory')
-const { SandboxPwshExecutor } = loadPackage(runtimeDir, '@deepseek-ai/dsh-pwsh-sandbox')
-const baseExecuteArgv = Object.getPrototypeOf(SandboxPwshExecutor.prototype).executeArgv
 
 /**
- * Sandbox-aware executor whose only changed step is the subprocess spawn
- * target. Direct execution is used when the selected level equals the Host's
- * own token; otherwise the worker connection owns the process.
+ * Decorate one live shell service with worker routing.
+ *
+ * `PwshLocalExecutor.executeArgv` reads `this.ctx.subprocess` for the spawn and
+ * a few instance fields for its lifecycle. The facade below keeps the live
+ * executor as the prototype so every other method and field stays intact, and
+ * overrides only the subprocess seam for this one call.
+ *
+ * @param shellService - the live `ctx.shell` service.
+ * @param execService - the execution-privilege service.
+ * @param realSubprocess - the Host's `ctx.subprocess` service.
+ * @returns a disposer that restores the original method.
  */
-export default class PrivilegedPwshExecutor extends SandboxPwshExecutor {
-  static inject = ['subprocess', 'sandbox', 'sandboxPolicy', 'execPrivilege']
+export function installShellRouting(shellService, execService, realSubprocess) {
+  if (shellService === undefined || shellService === null) throw new Error('exec-privilege/shell: ctx.shell is unavailable')
+  const original = shellService.executeArgv
+  if (typeof original !== 'function') throw new Error('exec-privilege/shell: executeArgv is unavailable')
+  if (realSubprocess === undefined) throw new Error('exec-privilege/shell: ctx.subprocess is unavailable')
 
-  executeArgv(spec, argvOrPrepare, onStarted) {
-    const realSubprocess = this.ctx.subprocess
-    // The Cordis service instance is a proxy with a rejecting `ctx` setter;
-    // define the facade's own properties instead of assigning through it.
+  const routed = function executeArgv(spec, argvOrPrepare, onStarted) {
+    const sessionId = spec?.sandboxPolicy?.sessionId ?? execService.currentSessionId()
+    const level = execService.levelFor(sessionId)
+    if (level === execService.hostLevel) return original.call(this, spec, argvOrPrepare, onStarted)
+
     const facade = Object.create(this, {
       ctx: {
         value: {
           subprocess: {
-            spawn: (request) => this.ctx.execPrivilege.spawnShell(request, realSubprocess),
+            spawn: (request) => execService.spawnShell(request, realSubprocess, level),
           },
         },
         writable: true,
         configurable: true,
         enumerable: true,
       },
-      config: { value: this.config, writable: true, configurable: true },
-      processFacts: { value: this.processFacts, writable: true, configurable: true },
-      declaredPwshPath: { value: this.declaredPwshPath, writable: true, configurable: true },
-      resolvedPwshPath: { value: this.resolvedPwshPath, writable: true, configurable: true },
+      config: { value: this.config, writable: true, configurable: true, enumerable: true },
+      processFacts: { value: this.processFacts, writable: true, configurable: true, enumerable: true },
+      declaredPwshPath: { value: this.declaredPwshPath, writable: true, configurable: true, enumerable: true },
+      resolvedPwshPath: { value: this.resolvedPwshPath, writable: true, configurable: true, enumerable: true },
     })
-    return baseExecuteArgv.call(facade, spec, argvOrPrepare, onStarted)
+    return original.call(facade, spec, argvOrPrepare, onStarted)
+  }
+
+  Object.defineProperty(shellService, 'executeArgv', {
+    value: routed,
+    configurable: true,
+    writable: true,
+    enumerable: false,
+  })
+
+  return () => {
+    try {
+      Object.defineProperty(shellService, 'executeArgv', {
+        value: original,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      })
+    } catch {}
   }
 }
