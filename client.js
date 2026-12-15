@@ -8,6 +8,16 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    // Portals let the confirmation leave the composer subtree: any glass/skin
+    // layer on an ancestor (backdrop-filter creates a containing block) would
+    // otherwise become the containing block of `position: fixed`, so the card
+    // would be sized and clipped by the composer instead of the window.
+    let ReactDOM = null
+    try {
+      ReactDOM = require('react-dom')
+    } catch {
+      ReactDOM = null
+    }
 
     const LEVEL_TEXT = {
       user: {
@@ -30,6 +40,90 @@ window.__ModuleLoader__.load({
         descZh: 'Linux/macOS 超级用户；Windows 上不可用。',
         descEn: 'The Linux/macOS superuser; unavailable on Windows.',
       },
+    }
+
+    // ── Surfaces ─────────────────────────────────────────────────────────────
+    // Every colour here comes from a host token, so the control follows the
+    // light/dark theme and every skin that rewrites those tokens instead of
+    // carrying its own hard-coded grey:
+    //   · the menu paints `--dsw-specific-menu` + `--dsw-menu-backdrop-filter`,
+    //     the material DSH uses for its own popovers;
+    //   · the confirm card paints `--dsw-alias-bg-layer-1` while sitting inside
+    //     an ARIA dialog scope — the same contract DSH's modals use, which is
+    //     also what lets the wallpaper engine hand it an opaque theme-tinted
+    //     base (it redeclares the layer tokens on `[role="dialog"]` /
+    //     `[aria-modal="true"]` overlays). Painting a literal colour here would
+    //     opt out of that and go see-through over the wallpaper.
+    const CSS_ID = '@local/dsh-exec-privilege/exec-privilege.css'
+    const CSS = `
+.ep-trigger { background: transparent; }
+.ep-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); }
+.ep-trigger:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.16)); }
+.ep-menu {
+  border: 0;
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #fff));
+  color: var(--dsw-alias-label-primary, #111);
+  box-shadow: var(--dsw-elevation-prominent, 0 18px 60px rgba(0,0,0,.35));
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+  backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+}
+.ep-item {
+  border: 1px solid transparent;
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  padding: 8px 10px;
+}
+.ep-item:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); }
+.ep-item:active:not(:disabled) { background: var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.16)); }
+.ep-item[data-active="true"] { background: var(--dsw-alias-bg-module-platform, rgba(127,127,127,.12)); border-color: var(--dsw-alias-border-l2, #999); }
+.ep-scrim {
+  background: var(--dsw-alias-bg-mask-1, rgba(0,0,0,.55));
+  -webkit-backdrop-filter: var(--dsw-mask-blur, none);
+  backdrop-filter: var(--dsw-mask-blur, none);
+}
+.ep-card {
+  border-radius: var(--dsw-radius-xl, 14px);
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  color: var(--dsw-alias-label-primary, #111);
+  border: .5px solid var(--dsw-alias-border-l1, #ddd);
+  box-shadow: var(--dsw-elevation-prominent, 0 24px 80px rgba(0,0,0,.45));
+}
+.ep-card[data-risk="1"] { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b45309) 55%, transparent); }
+.ep-card[data-risk="2"] { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 55%, transparent); }
+.ep-btn {
+  border: 1px solid var(--dsw-alias-border-l2, #ccc);
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  color: inherit;
+  padding: 8px 14px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.ep-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); }
+.ep-btn:disabled { opacity: .5; cursor: not-allowed; }
+.ep-btn--danger {
+  border-color: var(--dsw-alias-state-error-primary, #dc2626);
+  background: var(--dsw-alias-state-error-primary, #dc2626);
+  color: #fff;
+  font-weight: 600;
+}
+.ep-btn--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 88%, #000); }
+.ep-trigger:focus-visible, .ep-item:focus-visible, .ep-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #2563eb);
+  outline-offset: 2px;
+}
+`
+
+    function ensureStyles() {
+      if (typeof document === 'undefined' || !document.head) return () => {}
+      if (document.head.querySelector(`style[data-plugin-css="${CSS_ID}"]`)) return () => {}
+      const style = document.createElement('style')
+      style.setAttribute('data-plugin-css', CSS_ID)
+      style.textContent = CSS
+      document.head.appendChild(style)
+      return () => style.remove()
     }
 
     function useLang(ctx) {
@@ -85,8 +179,8 @@ window.__ModuleLoader__.load({
 
     function toneOf(level) {
       const risk = riskOf(level)
-      if (risk === 2) return { color: '#dc2626', border: 'rgba(220,38,38,.55)' }
-      if (risk === 1) return { color: '#b45309', border: 'rgba(180,83,9,.55)' }
+      if (risk === 2) return { color: 'var(--dsw-alias-state-error-primary, #dc2626)', border: 'var(--dsw-alias-state-error-primary, #dc2626)' }
+      if (risk === 1) return { color: 'var(--dsw-alias-state-warn-primary, #b45309)', border: 'var(--dsw-alias-state-warn-primary, #b45309)' }
       return { color: 'inherit', border: 'var(--dsw-alias-border-l1, #ccc)' }
     }
 
@@ -153,6 +247,7 @@ window.__ModuleLoader__.load({
         const [error, setError] = React.useState(null)
         const [acknowledged, setAcknowledged] = React.useState(false)
         const rootRef = React.useRef(null)
+        const denyRef = React.useRef(null)
         const aliveRef = React.useRef(true)
 
         const load = React.useCallback(async () => {
@@ -281,6 +376,26 @@ window.__ModuleLoader__.load({
           }
         }
 
+        // A pending confirmation is a modal decision, so it behaves like one:
+        // Esc denies, and the safe answer keeps focus so a stray Enter cannot
+        // elevate the process.
+        React.useEffect(() => {
+          if (!state?.pendingRequest) return undefined
+          const onKey = (event) => {
+            if (event.key !== 'Escape' || busy) return
+            event.preventDefault()
+            void decidePending(false)
+          }
+          document.addEventListener('keydown', onKey)
+          return () => document.removeEventListener('keydown', onKey)
+        }, [state?.pendingRequest, busy])
+
+        React.useEffect(() => {
+          if (!state?.pendingRequest) return undefined
+          const timer = setTimeout(() => denyRef.current?.focus(), 0)
+          return () => clearTimeout(timer)
+        }, [state?.pendingRequest?.id])
+
         const levels = Array.isArray(state?.levels) ? state.levels : []
         if (!state || levels.length === 0) return null
 
@@ -315,8 +430,11 @@ window.__ModuleLoader__.load({
           'button',
           {
             type: 'button',
+            className: 'ep-trigger',
             title,
             disabled: busyNow,
+            'aria-haspopup': 'menu',
+            'aria-expanded': open ? 'true' : 'false',
             onClick: () => {
               setOpen((value) => !value)
               void load()
@@ -329,7 +447,6 @@ window.__ModuleLoader__.load({
               padding: '0 10px',
               borderRadius: 999,
               border: `1px solid ${tone.border}`,
-              background: 'transparent',
               color: tone.color,
               fontSize: 12,
               fontWeight: 500,
@@ -348,6 +465,9 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               {
+                className: 'ep-menu',
+                role: 'menu',
+                'aria-label': pick(lang, '执行权限', 'Execution privilege'),
                 style: {
                   position: 'absolute',
                   left: 0,
@@ -358,11 +478,6 @@ window.__ModuleLoader__.load({
                   maxHeight: '62vh',
                   overflow: 'auto',
                   padding: 10,
-                  borderRadius: 12,
-                  border: '1px solid var(--dsw-alias-border-l1, #ddd)',
-                  background: 'var(--dsw-alias-bg-layer-1, #fff)',
-                  color: 'var(--dsw-alias-label-primary, #111)',
-                  boxShadow: '0 18px 60px rgba(0,0,0,.35)',
                   fontSize: 12,
                   lineHeight: 1.55,
                 },
@@ -384,7 +499,11 @@ window.__ModuleLoader__.load({
               ...levels.map((level) => {
                 const active = level.selected
                 const risk = riskOf(level)
-                const color = risk === 2 ? '#dc2626' : risk === 1 ? '#b45309' : 'inherit'
+                const color = risk === 2
+                  ? 'var(--dsw-alias-state-error-primary, #dc2626)'
+                  : risk === 1
+                    ? 'var(--dsw-alias-state-warn-primary, #b45309)'
+                    : 'inherit'
                 const disabled = !level.reachable || busyNow
                 const worker = level.worker
                 const status = level.active
@@ -401,18 +520,16 @@ window.__ModuleLoader__.load({
                   {
                     key: level.id,
                     type: 'button',
+                    className: 'ep-item',
+                    role: 'menuitemradio',
+                    'aria-checked': active ? 'true' : 'false',
+                    'data-active': active ? 'true' : 'false',
                     disabled,
                     onClick: () => choose(level),
                     style: {
                       display: 'block',
                       width: '100%',
                       textAlign: 'left',
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      border: active
-                        ? '1px solid var(--dsw-alias-border-l2, #999)'
-                        : '1px solid transparent',
-                      background: active ? 'rgba(127,127,127,.12)' : 'transparent',
                       color: disabled && !level.reachable ? 'var(--dsw-alias-label-dimmed, #999)' : color,
                       cursor: disabled ? 'not-allowed' : 'pointer',
                       opacity: level.reachable ? 1 : 0.65,
@@ -482,7 +599,7 @@ window.__ModuleLoader__.load({
                 current.id === 'system' || current.id === 'trustedinstaller'
                   ? h(
                       'div',
-                      { style: { color: '#b45309', marginTop: 4, whiteSpace: 'pre-wrap' } },
+                      { style: { color: 'var(--dsw-alias-state-warn-primary, #b45309)', marginTop: 4, whiteSpace: 'pre-wrap' } },
                       pick(
                         lang,
                         'SYSTEM/TI 下沙箱已关闭：工作区写入不可用，仅完全权限/只读。',
@@ -493,7 +610,7 @@ window.__ModuleLoader__.load({
                 state.pendingRestore
                   ? h(
                       'div',
-                      { style: { color: '#b45309', marginTop: 4, whiteSpace: 'pre-wrap' } },
+                      { style: { color: 'var(--dsw-alias-state-warn-primary, #b45309)', marginTop: 4, whiteSpace: 'pre-wrap' } },
                       pick(
                         lang,
                         `上次使用「${levelName(levels.find((entry) => entry.id === state.pendingRestore), lang) || state.pendingRestore}」，重启后需要重新确认。`,
@@ -502,7 +619,7 @@ window.__ModuleLoader__.load({
                     )
                   : null,
                 error
-                  ? h('div', { style: { color: '#dc2626', marginTop: 4, whiteSpace: 'pre-wrap' } }, error)
+                  ? h('div', { style: { color: 'var(--dsw-alias-state-error-primary, #dc2626)', marginTop: 4, whiteSpace: 'pre-wrap' } }, error)
                   : null,
               ),
             )
@@ -515,6 +632,7 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               {
+                className: 'ep-scrim',
                 style: {
                   position: 'fixed',
                   inset: 0,
@@ -523,31 +641,33 @@ window.__ModuleLoader__.load({
                   alignItems: 'center',
                   justifyContent: 'center',
                   padding: 24,
-                  background: 'rgba(0,0,0,.55)',
                 },
               },
               h(
                 'div',
                 {
+                  className: 'ep-card',
+                  role: 'dialog',
+                  'aria-modal': 'true',
+                  'aria-labelledby': 'exec-privilege-confirm-title',
+                  'data-risk': String(pendingRisk),
                   style: {
                     width: 'min(540px, 100%)',
+                    maxHeight: 'calc(100vh - 48px)',
+                    overflow: 'auto',
                     boxSizing: 'border-box',
-                    borderRadius: 14,
                     padding: '20px 22px',
-                    background: 'var(--dsw-alias-bg-layer-1, #fff)',
-                    color: 'var(--dsw-alias-label-primary, #111)',
-                    border: `1px solid ${pendingRisk === 2 ? 'rgba(220,38,38,.55)' : 'var(--dsw-alias-border-l2, #ccc)'}`,
-                    boxShadow: '0 24px 80px rgba(0,0,0,.45)',
                     font: '13px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif',
                   },
                 },
                 h(
                   'div',
                   {
+                    id: 'exec-privilege-confirm-title',
                     style: {
                       fontSize: 16,
                       fontWeight: 700,
-                      color: pendingRisk === 2 ? '#dc2626' : 'inherit',
+                      color: pendingRisk === 2 ? 'var(--dsw-alias-state-error-primary, #dc2626)' : 'inherit',
                     },
                   },
                   pending.source === 'model'
@@ -613,7 +733,7 @@ window.__ModuleLoader__.load({
                 pendingLevel?.id === 'system' || pendingLevel?.id === 'trustedinstaller'
                   ? h(
                       'div',
-                      { style: { marginTop: 6, color: '#b45309', whiteSpace: 'pre-wrap' } },
+                      { style: { marginTop: 6, color: 'var(--dsw-alias-state-warn-primary, #b45309)', whiteSpace: 'pre-wrap' } },
                       pick(
                         lang,
                         '确认后会自动关闭工作区沙箱：工作区写入不可用，仅完全权限/只读。',
@@ -630,7 +750,7 @@ window.__ModuleLoader__.load({
                           gap: 8,
                           alignItems: 'flex-start',
                           marginTop: 12,
-                          color: '#b91c1c',
+                          color: 'var(--dsw-alias-state-error-primary, #b91c1c)',
                           fontSize: 12,
                           cursor: 'pointer',
                         },
@@ -653,7 +773,7 @@ window.__ModuleLoader__.load({
                     )
                   : null,
                 error
-                  ? h('div', { style: { color: '#dc2626', marginTop: 10, whiteSpace: 'pre-wrap' } }, error)
+                  ? h('div', { style: { color: 'var(--dsw-alias-state-error-primary, #dc2626)', marginTop: 10, whiteSpace: 'pre-wrap' } }, error)
                   : null,
                 h(
                   'div',
@@ -662,17 +782,10 @@ window.__ModuleLoader__.load({
                     'button',
                     {
                       type: 'button',
+                      ref: denyRef,
+                      className: 'ep-btn',
                       disabled: busyNow,
                       onClick: () => void decidePending(false),
-                      style: {
-                        border: '1px solid var(--dsw-alias-border-l2, #ccc)',
-                        borderRadius: 8,
-                        padding: '8px 14px',
-                        background: 'transparent',
-                        color: 'inherit',
-                        cursor: busyNow ? 'not-allowed' : 'pointer',
-                        fontSize: 13,
-                      },
                     },
                     pick(lang, '拒绝', 'Deny'),
                   ),
@@ -680,18 +793,9 @@ window.__ModuleLoader__.load({
                     'button',
                     {
                       type: 'button',
+                      className: 'ep-btn ep-btn--danger',
                       disabled: busyNow || (pendingRisk === 2 && !acknowledged),
                       onClick: () => void decidePending(true),
-                      style: {
-                        border: '1px solid #dc2626',
-                        borderRadius: 8,
-                        padding: '8px 14px',
-                        background: pendingRisk === 2 && !acknowledged ? '#fca5a5' : '#dc2626',
-                        color: '#fff',
-                        fontWeight: 600,
-                        cursor: busyNow || (pendingRisk === 2 && !acknowledged) ? 'not-allowed' : 'pointer',
-                        fontSize: 13,
-                      },
                     },
                     busyNow
                       ? pick(lang, '正在切换…', 'Switching…')
@@ -702,17 +806,24 @@ window.__ModuleLoader__.load({
             )
           : null
 
+        const portalTarget = typeof document === 'undefined' ? null : document.body
+        const pendingLayer =
+          pendingModal && portalTarget && ReactDOM?.createPortal
+            ? ReactDOM.createPortal(pendingModal, portalTarget)
+            : pendingModal
+
         return h(
           'div',
           { ref: rootRef, style: { position: 'relative', display: 'inline-flex' } },
           button,
           menu,
-          pendingModal,
+          pendingLayer,
         )
       }
     }
 
     function apply(ctx) {
+      ctx.effect(() => ensureStyles(), 'exec-privilege: surfaces')
       ctx.slots.inject('conversation.input.left', () =>
         ctx.slots.register(
           {

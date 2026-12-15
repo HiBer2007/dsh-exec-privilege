@@ -1,5 +1,10 @@
 # dsh-exec-privilege
 
+> **本地 fork（0.1.1-zhsurfaces）**：本副本基于 HiBer2007/dsh-exec-privilege v0.1.1，
+> 只改了 `client.js` 的外观层，提权与沙箱逻辑未动。修复内容见文末
+> 「本地修改：窗口表面」一节 —— 原版的下拉菜单与确认框在壁纸 / 玻璃皮肤下会变成
+> 纯透明，文字直接压在页面内容上。
+
 给 DSH Desktop 加一个「执行权限」选择器：模型发起的文件修改、终端等工具可以明确地以
 **普通用户 / 管理员 / SYSTEM / TrustedInstaller** 身份执行，默认普通用户。按钮位于
 输入框工具行中「完全权限」权限选择器的右侧，样式与文档工坊的「文档修改」按钮一致。
@@ -112,3 +117,30 @@ Invoke-RestMethod "http://127.0.0.1:<port>/exec-privilege/selftest"
   TI 执行器的配置用 `icacls` 限制为 Administrators + SYSTEM 可读。
 - 选择 SYSTEM / TrustedInstaller 是高风险管理操作：确认框要求勾选风险提示。
 - 权限由 DSH 本体所在账户的 UAC 策略约束；本功能不会绕过 UAC、组策略或服务 ACL。
+
+## 本地修改：窗口表面
+
+原版把两个浮层的底色写进内联 `style`，其中确认框读 `--dsw-alias-bg-layer-1`、
+菜单也读同一个令牌。装了壁纸 / 玻璃皮肤之后，宿主把**页面层**的该令牌清成半透明，
+而皮肤只在它认得的 ARIA 浮层作用域里把令牌重声明为不透明底 ⇒ 这两个面既没有底色、
+也没有毛玻璃，就成了「文字直接压在正文上」。
+
+改法是把两个面交回宿主的样式契约，而不是自己涂一个颜色：
+
+- **菜单**：改用宿主浮层材质 `--dsw-specific-menu`（浅 94% / 深 94% 近似不透明）
+  + `--dsw-menu-backdrop-filter` + `--dsw-elevation-prominent`，并补 `role="menu"` /
+  `menuitemradio` / `aria-expanded`。宿主自己的弹层用同一套令牌，所以皮肤不会去改它。
+- **确认框**：卡片保留 `--dsw-alias-bg-layer-1`，但改为挂在 `role="dialog"` +
+  `aria-modal="true"` 的作用域内 —— 这正是宿主 Modal 的契约，也是壁纸插件
+  「第三方弹窗不透明底」开关（`floaterSolidBase`，默认开）的匹配范围
+  （`[role="dialog"]` / `[aria-modal="true"]` / `role="alertdialog"`，并排除类名含
+  `_dialog` 的宿主弹窗）。于是皮肤会按当前主题给它一层不透明地板，深浅色与换肤都跟得上。
+- **遮罩**：`--dsw-specific-mask`（缺省仍是 `rgba(0,0,0,.55)`）；按宿主规范，模态遮罩
+  只做半透明填充、不加背景模糊。
+- **交互态**：hover / active / focus-visible / 选中态改由注入的样式表用
+  `--dsw-alias-interactive-bg-hover`、`--dsw-alias-brand-primary` 等令牌表达，
+  不再是一堆写死的灰。
+- **位置与键盘**：确认框用 `createPortal` 挂到 `document.body`（祖先若带
+  `backdrop-filter` 会成为 `position: fixed` 的包含块，卡片就会被输入框尺寸裁掉），
+  并按模态行为补上 Esc = 拒绝、进入时焦点落在「拒绝」上。
+
