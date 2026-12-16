@@ -147,3 +147,14 @@ Invoke-RestMethod "http://127.0.0.1:<port>/exec-privilege/selftest"
 - **位置与键盘**：确认框用宿主的 `useDocumentPortal()` 挂到应用文档（祖先若带
   `backdrop-filter` 会成为 `position: fixed` 的包含块，卡片就会被输入框尺寸裁掉），
   因此它在**整个窗口**居中；并按模态行为补上 Esc = 拒绝、进入时焦点落在「拒绝」上。
+
+## 许可证
+
+本项目采用 **OH IT'S HiBer'S SHIT 私有许可证（OIHS）版本 1.1**。OIHS 是私有、源码可用的许可证，不是开源许可证，不向公众授予使用许可。
+
+除 OIHS 1.1 明确允许的情形外，任何使用均须取得单独的书面 OIHS-UAL；商业使用须取得明确允许商业使用的 UAL。官方发布的二进制发行文件可无需 UAL 用于非商业用途。贡献受 OIHS-CLA 管辖（参见 https://github.com/HiBer2007/OIHS）。
+
+- 英文正式文本：[LICENSE](LICENSE)
+- 中文译本：[LICENSE.CN](LICENSE.CN)
+
+SPDX-License-Identifier: LicenseRef-OIHS-1.1
